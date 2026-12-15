@@ -3,7 +3,8 @@
 // Provides paginated KV reads, status pipeline updates, direct-apply link resolution,
 // client-side deduping, and CSV export.
 
-const SECRET_KEY = "niyas-2026";
+// The access key lives in a Worker secret (Settings -> Variables -> DASHBOARD_KEY),
+// never in this file: the repository is public.
 
 export default {
   async fetch(request, env) {
@@ -19,8 +20,15 @@ export default {
       });
     }
 
+    if (!env.DASHBOARD_KEY) {
+      return new Response("Dashboard locked: set the DASHBOARD_KEY secret on this Worker.", {
+        status: 503,
+        headers: { "Content-Type": "text/plain" }
+      });
+    }
+
     const key = url.searchParams.get("key");
-    if (key !== SECRET_KEY) {
+    if (!key || key !== env.DASHBOARD_KEY) {
       return new Response("Unauthorized. Add ?key=YOUR_SECRET to the URL.", {
         status: 401,
         headers: { "Content-Type": "text/plain" }

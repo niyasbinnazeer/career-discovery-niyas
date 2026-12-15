@@ -14,6 +14,15 @@ const CONFIG = {
   MAX_ANALYZE_PER_RUN: 75,
   TARGET_MIN_ANALYZE: 30,
 
+  // Run-time guards. The GitHub job is killed at 30 minutes, which used to discard the
+  // whole run summary. Stop analyzing before that and always finish cleanly.
+  RUN_BUDGET_MS: 24 * 60 * 1000,
+  // Stop the analyze phase after this many analyzer failures in a row (usually the
+  // Gemini/Anthropic quota is exhausted, so every further call would just burn time).
+  MAX_CONSECUTIVE_ANALYZER_FAILURES: 5,
+  ANALYZER_TIMEOUT_MS: 75000,
+  ANALYZER_MAX_TRIES: 2,
+
   // Dedup keys persist 21 days (fresh window), preventing stale multi-month locks
   SEEN_TTL_SECONDS: 60 * 60 * 24 * 21,
 
@@ -155,6 +164,7 @@ const ENV = {
   ADZUNA_APP_KEY: process.env.ADZUNA_APP_KEY,
   JOOBLE_API_KEY: process.env.JOOBLE_API_KEY,
   RAPIDAPI_KEY: process.env.RAPIDAPI_KEY,
+  DASHBOARD_KEY: process.env.DASHBOARD_KEY,
 };
 
 function requireEnv(keys) {
@@ -499,9 +509,13 @@ function normalizePostedDate(raw) {
 
 async function cleanupStaleDashboardJobs() {
   if (!ENV.CAREER_ANALYZER_URL) return;
+  if (!ENV.DASHBOARD_KEY) {
+    console.warn("[maintenance] DASHBOARD_KEY not set — skipping stale-job cleanup.");
+    return;
+  }
   try {
     const dashUrl = ENV.CAREER_ANALYZER_URL.replace("career-intelligence-api-niyas", "career-dashboard-niyas");
-    const res = await fetch(`${dashUrl}/api/cleanup-stale?key=niyas-2026&days=15`, {
+    const res = await fetch(`${dashUrl}/api/cleanup-stale?key=${encodeURIComponent(ENV.DASHBOARD_KEY)}&days=15`, {
       method: "POST",
       headers: { "User-Agent": BROWSER_UA },
       signal: AbortSignal.timeout(15000),
@@ -896,31 +910,42 @@ async function analyzeAndSave(job, report) {
     directApplyUrl: job.directApplyUrl || "",
   };
 
-  const MAX_TRIES = 3;
+  // The analyzer worker itself waits up to 35s for Gemini and 30s for the Haiku fallback.
+  // The old 20s client timeout aborted slow-but-successful calls (the worker still saved
+  // the record, but the job was retried and never marked seen), so wait longer than the
+  // worker's own worst case and retry at most once.
+  const MAX_TRIES = CONFIG.ANALYZER_MAX_TRIES;
   for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
     try {
       const res = await fetch(ENV.CAREER_ANALYZER_URL, {
         method: "POST",
         headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(CONFIG.ANALYZER_TIMEOUT_MS),
       });
+
+      // Always read the body so the connection is released back to the pool.
+      let bodyText = "";
+      try { bodyText = await res.text(); } catch {}
       if (res.ok) return true;
 
-      let bodySnippet = "";
-      try { bodySnippet = (await res.text()).slice(0, 200); } catch {}
+      const bodySnippet = bodyText.slice(0, 200);
       const transient = res.status === 502 || res.status === 503 || res.status === 429
         || /503|high demand|RESOURCE_EXHAUSTED|overload/i.test(bodySnippet);
 
       if (transient && attempt < MAX_TRIES) {
-        await sleep(attempt * 1500);
+        await sleep(attempt * 2000);
         continue;
       }
-      report.push(`analyzer -> HTTP ${res.status}: ${bodySnippet}`);
+      const msg = `analyzer -> HTTP ${res.status}: ${bodySnippet}`;
+      console.warn(`[analyzer] ${job.company} - ${job.title}: ${msg}`);
+      report.push(msg);
       return false;
     } catch (e) {
-      if (attempt < MAX_TRIES) { await sleep(attempt * 1500); continue; }
-      report.push(`analyzer -> ERR: ${e.message}`);
+      if (attempt < MAX_TRIES) { await sleep(attempt * 2000); continue; }
+      const msg = `analyzer -> ERR: ${e.message}`;
+      console.warn(`[analyzer] ${job.company} - ${job.title}: ${msg}`);
+      report.push(msg);
       return false;
     }
   }
@@ -932,6 +957,7 @@ async function analyzeAndSave(job, report) {
 // =============================================================================
 async function main() {
   requireEnv(["CF_ACCOUNT_ID", "CF_API_TOKEN", "CF_KV_NAMESPACE_ID", "CAREER_ANALYZER_URL"]);
+  const runStartedAt = Date.now();
   const report = [];
   let collected = [];
 
@@ -1042,7 +1068,8 @@ async function main() {
   collected = interleaveBySource(collected);
 
   // ---- 3. Filter + dedup + analyze -----------------------------------------
-  let analyzed = 0, passed = 0, dupes = 0, attempts = 0;
+  let analyzed = 0, passed = 0, dupes = 0, attempts = 0, failures = 0, consecutiveFailures = 0;
+  let stopReason = "";
   const srcStats = {};
   const bump = (c, field) => {
     const k = (c || "?").toLowerCase();
@@ -1051,7 +1078,15 @@ async function main() {
 
   for (const job of collected) {
     if (analyzed >= CONFIG.MAX_ANALYZE_PER_RUN) {
-      report.push(`hit MAX_ANALYZE_PER_RUN (${CONFIG.MAX_ANALYZE_PER_RUN} jobs analyzed) — remaining roll to next run`);
+      stopReason = `hit MAX_ANALYZE_PER_RUN (${CONFIG.MAX_ANALYZE_PER_RUN} jobs analyzed) — remaining roll to next run`;
+      break;
+    }
+    if (Date.now() - runStartedAt > CONFIG.RUN_BUDGET_MS) {
+      stopReason = `run time budget (${Math.round(CONFIG.RUN_BUDGET_MS / 60000)} min) reached — remaining roll to next run`;
+      break;
+    }
+    if (consecutiveFailures >= CONFIG.MAX_CONSECUTIVE_ANALYZER_FAILURES) {
+      stopReason = `analyzer failed ${consecutiveFailures} times in a row (likely model quota or worker error) — stopping analysis for this run`;
       break;
     }
     if (!job.url) continue;
@@ -1093,7 +1128,11 @@ async function main() {
     }
 
     const ok = await analyzeAndSave(job, report);
-    if (ok) {
+    if (!ok) {
+      failures++;
+      consecutiveFailures++;
+    } else {
+      consecutiveFailures = 0;
       analyzed++;
       console.log(`[progress] Added job ${analyzed}/${CONFIG.MAX_ANALYZE_PER_RUN}: ${job.company} - ${job.title}`);
       bump(job.company, "analyzed");
@@ -1118,12 +1157,21 @@ async function main() {
     return `${k}: seen ${s.seen}, filtered-out ${s.filtered}, analyzed ${s.analyzed}`;
   });
 
+  if (stopReason) {
+    report.push(stopReason);
+    console.warn(`[stop] ${stopReason}`);
+  }
+
   const summary = {
     ranAt: new Date().toISOString(),
+    durationSeconds: Math.round((Date.now() - runStartedAt) / 1000),
     rawCollected: collected.length,
     passedPrefilter: passed,
     skippedDuplicates: dupes,
+    analyzerAttempts: attempts,
+    analyzerFailures: failures,
     analyzedAndSaved: analyzed,
+    stopReason,
     perSource: report,
     sourceDiagnostics: sourceDiag,
   };
